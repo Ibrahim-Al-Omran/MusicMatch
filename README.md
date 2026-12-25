@@ -22,14 +22,22 @@ These download links automatically serve the newest successful main build. Both 
 
 ### Windows SmartScreen and Defender warnings
 
-The Windows download is free and currently **unsigned**; no paid Windows code-signing certificate is used. Microsoft Defender may flag the ZIP or `MusicMatch.exe` **while the download finishes** (often `Behavior:Win32/Persistence.A!ml`). That is a machine-learning false positive common to unsigned PyInstaller apps, not evidence of malware in this repository.
+The Windows build is unsigned, so warnings can still appear. Code signing is the lasting fix.
 
-If you downloaded `MusicMatch-Windows.zip` from this repository's GitHub Release and trust it:
+Two warnings are possible:
 
-1. In Windows Security, allow/restore the MusicMatch download or add an exclusion for that ZIP/folder.
-2. On first launch, if SmartScreen shows **Windows protected your PC**, click **More info → Run anyway**.
+- **Browser (Edge or Chrome):** the file "isn't commonly downloaded". Keep the file from the browser's downloads list.
+- **SmartScreen on launch:** **Windows protected your PC**. Click **More info → Run anyway**.
 
-Keep SmartScreen and antivirus enabled. These steps only allow this download on your computer. A future Authenticode-signed Windows build would be the lasting fix for reputation warnings.
+Each release ZIP is scanned with Microsoft Defender in GitHub Actions before publishing, but a clean scan is not a guarantee. GitHub shows each file's SHA-256 on the release page. Check it in PowerShell:
+
+```powershell
+Get-FileHash .\MusicMatch-Windows.zip
+```
+
+If Microsoft Defender names an actual threat, do not override it or add an exclusion, and do not run the file. Open an issue with the exact detection name and app version; the maintainer can submit the file at https://www.microsoft.com/en-us/wdsi/filesubmission. Alternatively, run from source instead.
+
+Keep SmartScreen and antivirus enabled.
 
 ## Setup
 
@@ -45,7 +53,7 @@ The window is resizable on Mac and Windows. The dashboard uses the available win
 
 MusicMatch checks for updates in the background when opened and daily while the window stays running, with network checks limited to once every 24 hours. When a newer release has a ZIP ready for your platform, a banner offers **Download**. This opens the ZIP in your browser; it does not install or replace the app automatically. Offline or failed checks are silent.
 
-Every push to main builds both apps in GitHub Actions, including signing and notarizing the Mac app. After both builds succeed, the workflow assigns a new version and publishes both ZIPs together as the latest GitHub Release. The download links above and in-app update checks then use that release. Builds are also available in the run's **Artifacts** section. CI embeds the chosen release version in both apps; the source VERSION file sets the minimum next version. Manual runs on other branches create artifacts only.
+Every push to main builds both apps in GitHub Actions, including signing and notarizing the Mac app. Pull requests run the same tests and builds without publishing or Mac signing. After both builds succeed, the workflow assigns a new version and publishes both ZIPs together as the latest GitHub Release. The download links above and in-app update checks then use that release. Builds are also available in the run's **Artifacts** section. CI embeds the chosen release version in both apps; the source VERSION file sets the minimum next version. Manual runs on other branches create artifacts only.
 
 ### Brightness and color boost
 

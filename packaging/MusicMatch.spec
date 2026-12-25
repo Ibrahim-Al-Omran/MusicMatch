@@ -41,11 +41,12 @@ _exe_args = dict(
     name="MusicMatch",
     console=False,
     icon=str(ICON),
+    upx=False,  # packed executables trip antivirus heuristics
 )
 if VERSION_INFO is not None:
     _exe_args["version"] = str(VERSION_INFO)
 exe = EXE(pyz, a.scripts, [], **_exe_args)
-coll = COLLECT(exe, a.binaries, a.datas, name="MusicMatch")
+coll = COLLECT(exe, a.binaries, a.datas, name="MusicMatch", upx=False)
 
 if sys.platform == "darwin":
     app = BUNDLE(

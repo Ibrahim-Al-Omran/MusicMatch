@@ -5,14 +5,17 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: musicmatch-release
-  cancel-in-progress: false
+  # PR runs cancel superseded runs per PR; release runs share one group and never cancel.
+  group: ${{ github.event_name == 'pull_request' && format('musicmatch-pr-{0}', github.event.pull_request.number) || 'musicmatch-release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -22,7 +25,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       publish: ${{ steps.release.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Choose release version
@@ -41,9 +44,9 @@ jobs:
             asset: MusicMatch-macOS.zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -65,7 +68,8 @@ jobs:
         run: python packaging/verify_bundle.py
 
       - name: Sign, notarize, and zip (macOS)
-        if: runner.os == 'macOS'
+        # PRs from forks have no signing secrets, so skip the ZIP on pull_request.
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
         shell: bash
         env:
           MAC_P12: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -187,17 +191,70 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist/MusicMatch -DestinationPath ${{ matrix.asset }}
 
-      - uses: actions/upload-artifact@v4
+      - name: Scan download with Microsoft Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $platformRoot = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
+          $mpCmdRun = $null
+          # Prefer the newest platform folder, then fall back to Program Files.
+          if (Test-Path -LiteralPath $platformRoot) {
+            $platform = Get-ChildItem -LiteralPath $platformRoot -Directory |
+              Sort-Object { try { [version]($_.Name -replace '-.*$','') } catch { [version]'0.0.0.0' } } -Descending |
+              Select-Object -First 1
+            if ($platform) {
+              $candidate = Join-Path $platform.FullName 'MpCmdRun.exe'
+              if (Test-Path -LiteralPath $candidate) { $mpCmdRun = $candidate }
+            }
+          }
+          if (-not $mpCmdRun) {
+            $fallback = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+            if (Test-Path -LiteralPath $fallback) { $mpCmdRun = $fallback }
+          }
+          if (-not $mpCmdRun) {
+            Write-Error 'MpCmdRun.exe was not found.'
+            exit 1
+          }
+
+          # Signature updates are best effort; a failure only warns.
+          & $mpCmdRun -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Defender signature update failed with exit code $LASTEXITCODE."
+          }
+
+          # Scan the folder and ZIP by absolute path without touching Defender settings.
+          $targets = @(
+            (Resolve-Path -LiteralPath 'dist/MusicMatch').Path,
+            (Resolve-Path -LiteralPath "${{ matrix.asset }}").Path
+          )
+          foreach ($target in $targets) {
+            Write-Host "Scanning $target"
+            & $mpCmdRun -Scan -ScanType 3 -File $target -DisableRemediation
+            $scanExit = $LASTEXITCODE
+            if ($scanExit -ne 0) {
+              Write-Error "Defender scan failed for $target with exit code $scanExit."
+              exit $scanExit
+            }
+          }
+          # pwsh on Actions appends exit $LASTEXITCODE; force success after tolerated update failure.
+          exit 0
+
+      - uses: actions/upload-artifact@v7
+        # PR macOS builds are unsigned and have no ZIP to upload.
+        if: github.event_name != 'pull_request' || runner.os == 'Windows'
         with:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
   publish:
     needs: [prepare, build]
-    if: needs.prepare.outputs.publish == 'true'
+    if: needs.prepare.outputs.publish == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # only publishing needs write access
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: MusicMatch-*.zip
           merge-multiple: true

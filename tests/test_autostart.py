@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,34 +74,27 @@ class WindowsAutostartTests(unittest.TestCase):
 
         with mock.patch.object(autostart, "_write_shortcut", side_effect=fake_write), \
              mock.patch.object(autostart, "_shortcut_target", return_value=None), \
-             mock.patch("winreg.CreateKey") as create_key, \
-             mock.patch("winreg.SetValueEx") as set_value:
+             mock.patch.dict("sys.modules", {"winreg": (winreg := mock.Mock())}):
             autostart.install_windows_app()
 
         self.assertTrue(any(path == autostart.start_menu_shortcut() for path in written))
-        create_key.assert_not_called()
-        set_value.assert_not_called()
+        winreg.CreateKey.assert_not_called()
+        winreg.SetValueEx.assert_not_called()
 
-    def test_write_shortcut_never_uses_execution_policy_bypass(self):
-        calls = []
+    @unittest.skipUnless(sys.platform == "win32", "needs the Windows shell")
+    def test_shortcut_round_trips_without_starting_a_process(self):
+        path = self.base / "Ünï 'quoted'" / "MusicMatch.lnk"
+        target = str(self.base / "install" / "MusicMatch.exe")
+        with mock.patch.object(autostart.subprocess, "Popen") as popen:
+            autostart._write_shortcut(path, target, "--background", str(self.base), str(self.base / "MusicMatch.ico"))
+            self.assertEqual(autostart._shortcut_target(path), (target, "--background"))
+        popen.assert_not_called()
 
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            return mock.Mock(returncode=0, stdout="", stderr="")
-
-        with mock.patch.object(autostart.subprocess, "run", side_effect=fake_run):
-            autostart._write_shortcut(
-                self.base / "MusicMatch.lnk",
-                str(self.base / "MusicMatch.exe"),
-                "",
-                str(self.base),
-                str(self.base / "MusicMatch.ico"),
-            )
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][:3], ["powershell", "-NoProfile", "-Command"])
-        self.assertNotIn("-ExecutionPolicy", calls[0])
-        self.assertNotIn("Bypass", " ".join(calls[0]))
+    @unittest.skipUnless(sys.platform == "win32", "needs the Windows shell")
+    def test_unreadable_shortcut_is_replaced_not_fatal(self):
+        path = self.base / "MusicMatch.lnk"
+        path.write_text("not a shortcut", encoding="utf-8")
+        self.assertIsNone(autostart._shortcut_target(path))
 
 
 if __name__ == "__main__":

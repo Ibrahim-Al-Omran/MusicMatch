@@ -2,20 +2,24 @@
 
 The downloadable Windows build is a portable ZIP. It must not look like a stealth
 installer: no HKCU Run-key writes, no Apps & Features uninstall registration, and
-no PowerShell ExecutionPolicy Bypass. Start-at-login uses a Startup-folder
-shortcut the user can see and remove.
+no PowerShell child processes. Start-at-login uses a Startup-folder shortcut the user
+can see and remove.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import plistlib
 import subprocess
 import sys
 from pathlib import Path
 
+from . import shortcut
 from .config import DATA_DIR, FROZEN, RESOURCES, ROOT
 from .service import command, python_for_background
+
+log = logging.getLogger(__name__)
 
 APP_NAME = "MusicMatch"
 LAUNCHER = ROOT / "background.pyw"
@@ -154,37 +158,15 @@ def _clear_legacy_uninstall_key() -> None:
 
 def _shortcut_target(path: Path) -> tuple[str, str] | None:
     """Return (target, arguments) for an existing .lnk, or None if unreadable."""
-    q = str(path).replace("'", "''")
-    script = (
-        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{q}'); "
-        f"Write-Output $s.TargetPath; Write-Output $s.Arguments"
-    )
     try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
+        return shortcut.read(path)
+    except OSError:
         return None
-    if result.returncode != 0:
-        return None
-    lines = [line.rstrip("\r") for line in result.stdout.splitlines()]
-    if not lines:
-        return None
-    return lines[0], (lines[1] if len(lines) > 1 else "")
 
 
 def _write_shortcut(path: Path, target: str, arguments: str, workdir: str, icon: str) -> None:
-    """Create a .lnk with WScript.Shell. Avoids ExecutionPolicy Bypass."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    q = lambda s: "'" + s.replace("'", "''") + "'"  # noqa: E731
-    script = (
-        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut({q(str(path))}); "
-        f"$s.TargetPath = {q(target)}; $s.Arguments = {q(arguments)}; "
-        f"$s.WorkingDirectory = {q(workdir)}; $s.IconLocation = {q(icon + ',0')}; "
-        f"$s.Description = '{APP_NAME}'; $s.Save()"
-    )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        check=False, capture_output=True, timeout=15,
-    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shortcut.write(path, target, arguments, workdir, icon, APP_NAME)
+    except OSError as exc:
+        log.warning("Could not create shortcut %s: %s", path, exc)
