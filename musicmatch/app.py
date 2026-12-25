@@ -32,6 +32,9 @@ RATE_LIMIT_CHECK_SECONDS = 30
 # Still never poll faster than TRACK_END_MIN_SECONDS (keeps Spotify quota healthy).
 TRACK_END_LEAD_SECONDS = 3.0
 TRACK_END_MIN_SECONDS = 3.0
+# Poll quickly right after a song changes so rapid skips are caught promptly.
+NEW_SONG_WINDOW_SECONDS = 5.0
+NEW_SONG_POLL_SECONDS = 1.0
 # Changing these means previously computed album colors are wrong.
 COLOR_SETTINGS = ("color_mode", "min_saturation", "neutral_color")
 PREFETCH_COUNT = 5
@@ -106,6 +109,8 @@ class MusicMatch:
         self._prefetching = False
         self._paused = False
         self._current_key: str | None = None
+        self._song_key: tuple[str, str] | None = None
+        self._song_seen_at = 0.0
         self._last_active = time.monotonic()
         self._idle_applied = False
         self._config_mtime = self._read_mtime()
@@ -212,7 +217,13 @@ class MusicMatch:
         if playing and playing.is_playing:
             self._last_active = now
             self._idle_applied = False
+            song_key = (playing.kind, playing.item_id)
+            if song_key != self._song_key:
+                self._song_key = song_key
+                self._song_seen_at = time.monotonic()
             self._on_playing(playing)
+            if time.monotonic() - self._song_seen_at < NEW_SONG_WINDOW_SECONDS:
+                return min(self.cfg.poll_interval, NEW_SONG_POLL_SECONDS)
             return next_poll_seconds(playing.remaining_ms, self.cfg.poll_interval)
 
         if not self._idle_applied and now - self._last_active >= self.cfg.idle_after:

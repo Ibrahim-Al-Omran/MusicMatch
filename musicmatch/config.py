@@ -116,6 +116,8 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if "start_syncing_on_launch" in raw:  # renamed when the background service arrived
         raw.setdefault("start_at_login", raw.pop("start_syncing_on_launch"))
+    if raw.get("poll_interval") == 1:  # old default written to existing config.json files
+        raw["poll_interval"] = 5.0
     known = {f.name for f in fields(Config)}
     unknown = set(raw) - known
     if unknown:

@@ -38,6 +38,14 @@ class PackagedSettingsTests(unittest.TestCase):
                         self.assertEqual(config.load_config(path).brightness, 100)
                         self.assertEqual(config.load_config(path).min_saturation, 0.5)
 
+    def test_old_default_poll_interval_is_migrated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.json"
+            for saved, expected in ((1.0, 5.0), (2.0, 2.0)):
+                with self.subTest(saved=saved):
+                    config.save_config(config.Config(poll_interval=saved), path)
+                    self.assertEqual(config.load_config(path).poll_interval, expected)
+
     def test_packaged_background_uses_same_executable_as_window(self):
         executable = str(ROOT / "dist" / "MusicMatch" / "MusicMatch.exe")
         with mock.patch.object(service, "FROZEN", True), \

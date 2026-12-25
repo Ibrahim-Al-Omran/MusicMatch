@@ -20,6 +20,8 @@ class SongBrightnessTests(unittest.TestCase):
         self.engine.lights = mock.Mock()
         self.engine._settings_lock = threading.Lock()
         self.engine._current_key = None
+        self.engine._song_key = None
+        self.engine._song_seen_at = 0.0
         self.engine._color_cache = {}
         self.engine._cache_generation = 0
         self.engine._save_color_cache = mock.Mock()
@@ -52,6 +54,8 @@ class SongBrightnessTests(unittest.TestCase):
         self.engine.cfg = replace(self.engine.cfg, poll_interval=5.0, sync_enabled=True)
         self.engine.spotify = mock.Mock()
         self.engine._on_playing = mock.Mock()
+        self.engine._song_key = (self.song.kind, self.song.item_id)
+        self.engine._song_seen_at = time.monotonic() - app.NEW_SONG_WINDOW_SECONDS - 1
         cases = (
             (120_000, 5.0),  # far from end → normal poll
             (8_000, 5.0),    # 8s left → still a full poll
@@ -65,6 +69,77 @@ class SongBrightnessTests(unittest.TestCase):
                     self.engine.spotify.now_playing.return_value = replace(
                         self.song, remaining_ms=remaining_ms)
                     self.assertEqual(self.engine.tick(), expected)
+
+    def _start_polling_engine(self):
+        self.engine.cfg = replace(self.engine.cfg, poll_interval=5.0, sync_enabled=True)
+        self.engine.spotify = mock.Mock()
+        self.engine._on_playing = mock.Mock()
+        self.engine._reload_config = mock.Mock()
+        self.engine._reload_color_cache = mock.Mock()
+
+    def test_new_song_polls_each_second_during_window_then_normal_interval(self):
+        self._start_polling_engine()
+        self.engine.spotify.now_playing.return_value = replace(self.song, remaining_ms=120_000)
+        clock = [100.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(self.engine.tick(), 1.0)
+            for offset in (1.0, 2.0, 3.0, 4.0):
+                clock[0] = 100.0 + offset
+                self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 105.0
+            self.assertEqual(self.engine.tick(), 5.0)
+
+    def test_skip_inside_window_restarts_it(self):
+        self._start_polling_engine()
+        first = replace(self.song, item_id="first", remaining_ms=120_000)
+        second = replace(self.song, item_id="second", remaining_ms=120_000)
+        self.engine.spotify.now_playing.return_value = first
+        clock = [100.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 103.0
+            self.engine.spotify.now_playing.return_value = second
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 107.9
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 108.0
+            self.assertEqual(self.engine.tick(), 5.0)
+
+    def test_settings_change_resetting_current_key_does_not_restart_window(self):
+        self._start_polling_engine()
+        self.engine.spotify.now_playing.return_value = replace(self.song, remaining_ms=120_000)
+        clock = [100.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(self.engine.tick(), 1.0)
+            self.engine._current_key = "current"
+            self.engine.update_settings(replace(self.engine.cfg, min_saturation=0.99))
+            self.assertIsNone(self.engine._current_key)
+            clock[0] = 104.0
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 105.0
+            self.assertEqual(self.engine.tick(), 5.0)
+
+    def test_pausing_and_resuming_same_song_does_not_restart_window(self):
+        self._start_polling_engine()
+        playing = replace(self.song, remaining_ms=120_000)
+        self.engine.spotify.now_playing.return_value = playing
+        clock = [100.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 101.0
+            self.engine.spotify.now_playing.return_value = replace(playing, is_playing=False)
+            self.assertEqual(self.engine.tick(), 5.0)
+            clock[0] = 102.0
+            self.engine.spotify.now_playing.return_value = playing
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 103.0
+            self.engine.cfg = replace(self.engine.cfg, sync_enabled=False)
+            self.assertEqual(self.engine.tick(), 5.0)
+            clock[0] = 104.0
+            self.engine.cfg = replace(self.engine.cfg, sync_enabled=True)
+            self.assertEqual(self.engine.tick(), 1.0)
+            clock[0] = 105.0
+            self.assertEqual(self.engine.tick(), 5.0)
 
     def test_next_poll_seconds_helpers(self):
         self.assertEqual(app.next_poll_seconds(None, 5.0), 5.0)
