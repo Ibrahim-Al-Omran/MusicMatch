@@ -1,5 +1,6 @@
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -25,8 +26,51 @@ class SongBrightnessTests(unittest.TestCase):
         self.engine._remember = mock.Mock()
         self.engine._prefetch_upcoming = mock.Mock()
         self.engine.on_track = None
+        self.engine._rate_limited_until = 0.0
+        self.engine._paused = False
+        self.engine._last_active = 0.0
+        self.engine._idle_applied = True
         self.song = NowPlaying('track', 'first', 'Song', 'Artist', 'Album',
                                'https://example/cover', 'Player', True, 10000)
+
+    def test_spotify_quota_waits_without_freezing_for_hours(self):
+        from spotipy.exceptions import SpotifyException
+
+        self.engine.cfg = replace(self.engine.cfg, poll_interval=5.0)
+        exc = SpotifyException(429, -1, "Too many requests", headers={"Retry-After": "32000"})
+        sleep_for, backoff = self.engine._handle_spotify_error(exc, 5)
+        self.assertEqual(sleep_for, app.RATE_LIMIT_CHECK_SECONDS)
+        self.assertEqual(backoff, 5.0)
+        self.assertGreater(self.engine._rate_limited_until, time.monotonic() + 1000)
+        self.engine.spotify = mock.Mock()
+        with mock.patch.object(self.engine, "_reload_config"), \
+             mock.patch.object(self.engine, "_reload_color_cache"):
+            self.assertEqual(self.engine.tick(), app.RATE_LIMIT_CHECK_SECONDS)
+            self.engine.spotify.now_playing.assert_not_called()
+
+    def test_playing_poll_uses_track_end_lead_without_sub_three_second_spam(self):
+        self.engine.cfg = replace(self.engine.cfg, poll_interval=5.0, sync_enabled=True)
+        self.engine.spotify = mock.Mock()
+        self.engine._on_playing = mock.Mock()
+        cases = (
+            (120_000, 5.0),  # far from end → normal poll
+            (8_000, 5.0),    # 8s left → still a full poll
+            (6_000, 3.0),    # wake ~3s before end
+            (800, 3.0),      # inside the lead window → floor at 3s, not 0.5s
+        )
+        with mock.patch.object(self.engine, "_reload_config"), \
+             mock.patch.object(self.engine, "_reload_color_cache"):
+            for remaining_ms, expected in cases:
+                with self.subTest(remaining_ms=remaining_ms):
+                    self.engine.spotify.now_playing.return_value = replace(
+                        self.song, remaining_ms=remaining_ms)
+                    self.assertEqual(self.engine.tick(), expected)
+
+    def test_next_poll_seconds_helpers(self):
+        self.assertEqual(app.next_poll_seconds(None, 5.0), 5.0)
+        self.assertEqual(app.next_poll_seconds(120_000, 5.0), 5.0)
+        self.assertEqual(app.next_poll_seconds(6_000, 5.0), 3.0)
+        self.assertEqual(app.next_poll_seconds(500, 5.0), 3.0)
 
     def test_new_and_cached_songs_preserve_live_brightness(self):
         color = (255, 90, 0)

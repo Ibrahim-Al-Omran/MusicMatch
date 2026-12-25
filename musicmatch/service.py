@@ -242,7 +242,22 @@ class Service:
             try:
                 user = cached_login(cfg)
             except Exception as exc:
+                from spotipy.exceptions import SpotifyException
+
+                from .spotify_client import retry_after_seconds
+
                 user = None
+                if isinstance(exc, SpotifyException) and exc.http_status == 429:
+                    wait_for = retry_after_seconds(exc, default=60)
+                    hours = wait_for / 3600
+                    message = (
+                        f"Spotify app quota exceeded for ~{hours:.1f}h. "
+                        "Wait, or paste a new Client ID/secret from developer.spotify.com/dashboard"
+                    )
+                    log.warning(message)
+                    self.update_state(status="error", message=message)
+                    self.stop.wait(min(30, wait_for))
+                    continue
                 log.debug("login check failed: %s", exc)
             if not user:
                 self.update_state(status="setup", message="Connect Spotify in the MusicMatch window")

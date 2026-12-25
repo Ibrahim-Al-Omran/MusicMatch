@@ -69,7 +69,7 @@ class Config:
     # (Magic Home controllers fade by themselves). >0 adds a stepped software fade for
     # controllers that snap instead.
     fade_seconds: float = 0.0
-    poll_interval: float = 1.0
+    poll_interval: float = 5.0
     # If false, lights that were switched off (e.g. "Alexa, turn off the lights") stay off.
     auto_turn_on: bool = False
 

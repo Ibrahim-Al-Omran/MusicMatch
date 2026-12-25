@@ -120,8 +120,50 @@ def connect_spotify(cfg: Config, timeout: float = 180) -> str:
     if "error" in result:
         raise ConnectionError(result["error"])
     token = auth.get_access_token(code=result["code"], check_cache=False, as_dict=False)
-    me = spotipy.Spotify(auth=token, requests_timeout=10).current_user()
+    me = _attach_no_rate_limit_sleep(
+        spotipy.Spotify(auth=token, requests_timeout=10, status_forcelist=(500, 502, 503, 504))
+    ).current_user()
     return me.get("display_name") or me["id"]
+
+
+def retry_after_seconds(exc: BaseException, default: float = 30) -> float:
+    """Seconds Spotify asked us to wait after a 429. Caps urllib3's multi-hour sleeps."""
+    headers = getattr(exc, "headers", None) or {}
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _attach_no_rate_limit_sleep(client: spotipy.Spotify) -> spotipy.Spotify:
+    """Raise 429 immediately; urllib3 would otherwise sleep the full Retry-After."""
+    import requests
+    from spotipy.util import Retry
+
+    retry = Retry(
+        total=getattr(client, "retries", 3),
+        connect=None,
+        read=False,
+        allowed_methods=frozenset(["GET", "POST", "PUT", "DELETE"]),
+        status=getattr(client, "status_retries", 3),
+        backoff_factor=getattr(client, "backoff_factor", 0.3),
+        status_forcelist=(500, 502, 503, 504),
+        respect_retry_after_header=False,
+    )
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    client._session.mount("http://", adapter)
+    client._session.mount("https://", adapter)
+    return client
+
+
+def _spotify_client(cfg: Config, open_browser: bool = True) -> spotipy.Spotify:
+    return _attach_no_rate_limit_sleep(spotipy.Spotify(
+        auth_manager=_make_auth(cfg, open_browser),
+        requests_timeout=10,
+        retries=3,
+        status_forcelist=(500, 502, 503, 504),
+    ))
 
 
 def cached_login(cfg: Config) -> str | None:
@@ -130,7 +172,9 @@ def cached_login(cfg: Config) -> str | None:
     token = auth.validate_token(auth.cache_handler.get_cached_token())
     if not token:
         return None
-    me = spotipy.Spotify(auth=token["access_token"], requests_timeout=10).current_user()
+    me = _attach_no_rate_limit_sleep(
+        spotipy.Spotify(auth=token["access_token"], requests_timeout=10, status_forcelist=(500, 502, 503, 504))
+    ).current_user()
     return me.get("display_name") or me["id"]
 
 
@@ -139,9 +183,7 @@ class SpotifyWatcher:
     any device: Echo/Alexa, PlayStation, Mac, phone, TV, web player, etc."""
 
     def __init__(self, cfg: Config, open_browser: bool = True):
-        self.sp = spotipy.Spotify(
-            auth_manager=_make_auth(cfg, open_browser), requests_timeout=10, retries=3
-        )
+        self.sp = _spotify_client(cfg, open_browser)
 
     def whoami(self) -> str:
         me = self.sp.current_user()

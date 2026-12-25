@@ -20,17 +20,21 @@ from .color import (
 from . import devices
 from .config import COLOR_CACHE_PATH, CONFIG_PATH, DATA_DIR, RGB, Config, ConfigError, load_config
 from .lights import LightGroup
-from .spotify_client import NowPlaying, SpotifyWatcher
+from .spotify_client import NowPlaying, SpotifyWatcher, retry_after_seconds
 
 log = logging.getLogger(__name__)
 
 MAX_BACKOFF_SECONDS = 60
-# Poll just after a track should end so the color changes with the music, not up to
-# poll_interval later.
-TRACK_END_SLACK_SECONDS = 0.4
+# While Spotify says QUOTA_EXCEEDED, re-check config/credentials this often without
+# hammering the API every poll_interval.
+RATE_LIMIT_CHECK_SECONDS = 30
+# Wake this many seconds before a track ends so the next song's lights apply promptly.
+# Still never poll faster than TRACK_END_MIN_SECONDS (keeps Spotify quota healthy).
+TRACK_END_LEAD_SECONDS = 3.0
+TRACK_END_MIN_SECONDS = 3.0
 # Changing these means previously computed album colors are wrong.
 COLOR_SETTINGS = ("color_mode", "min_saturation", "neutral_color")
-PREFETCH_COUNT = 12
+PREFETCH_COUNT = 5
 
 TrackCallback = Callable[[NowPlaying | None, RGB | None], None]
 
@@ -40,6 +44,29 @@ INSTANCE_LOCK_PATH = DATA_DIR / ".musicmatch.lock"
 
 class AlreadyRunning(Exception):
     pass
+
+
+def next_poll_seconds(
+    remaining_ms: int | None,
+    poll_interval: float,
+    lead: float = TRACK_END_LEAD_SECONDS,
+    minimum: float = TRACK_END_MIN_SECONDS,
+) -> float:
+    """Seconds to wait before the next Spotify poll.
+
+    Far from the end of a track: use ``poll_interval``. Near the end: wake about
+    ``lead`` seconds early so the next song's color applies promptly, without
+    polling faster than ``minimum``.
+    """
+    if remaining_ms is None:
+        return poll_interval
+    remaining = max(0.0, remaining_ms / 1000.0)
+    until_lead = remaining - lead
+    if until_lead >= poll_interval:
+        return poll_interval
+    if until_lead > minimum:
+        return until_lead
+    return min(poll_interval, minimum)
 
 
 def _acquire_instance_lock(path: Path | None = None) -> IO:
@@ -83,6 +110,7 @@ class MusicMatch:
         self._idle_applied = False
         self._config_mtime = self._read_mtime()
         self._settings_lock = threading.Lock()
+        self._rate_limited_until = 0.0
 
     def run(self, stop: threading.Event | None = None, use_lock: bool = True) -> None:
         """use_lock=False when the caller (the background service) already holds it."""
@@ -91,7 +119,11 @@ class MusicMatch:
         stop = stop or threading.Event()
         lock = _acquire_instance_lock() if use_lock else None
         try:
-            log.info("Logged in to Spotify as %s", self.spotify.whoami())
+            try:
+                log.info("Logged in to Spotify as %s", self.spotify.whoami())
+            except Exception as exc:
+                # Quota can already be exhausted before the first poll.
+                self._handle_spotify_error(exc, self.cfg.poll_interval)
             names = [devices.describe(e) for e in self.cfg.enabled_lights()]
             log.info("Controlling %d light(s): %s", len(names), ", ".join(names))
             log.info("Brightness %d%%. Waiting for music...", self.cfg.brightness)
@@ -102,19 +134,41 @@ class MusicMatch:
                     sleep_for = self.tick()
                     backoff = self.cfg.poll_interval
                 except Exception as exc:
-                    log.warning("Spotify/network error: %s (retrying in %ds)", exc, backoff)
-                    sleep_for = backoff
-                    backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+                    sleep_for, backoff = self._handle_spotify_error(exc, backoff)
                 wait(sleep_for)
         finally:
             if lock:
                 lock.close()
+
+    def _handle_spotify_error(self, exc: Exception, backoff: float) -> tuple[float, float]:
+        from spotipy.exceptions import SpotifyException
+
+        if isinstance(exc, SpotifyException) and exc.http_status == 429:
+            wait_for = retry_after_seconds(exc, default=backoff)
+            self._rate_limited_until = time.monotonic() + wait_for
+            hours = wait_for / 3600
+            # INFO so the tray/window status picks it up (StateLogHandler is INFO+).
+            log.info(
+                "Spotify app quota exceeded for ~%.1f hours. Wait it out, or paste a "
+                "new Client ID and secret from https://developer.spotify.com/dashboard",
+                hours,
+            )
+            return min(RATE_LIMIT_CHECK_SECONDS, wait_for), self.cfg.poll_interval
+
+        log.warning("Spotify/network error: %s (retrying in %ds)", exc, backoff)
+        return backoff, min(backoff * 2, MAX_BACKOFF_SECONDS)
 
     def update_settings(self, fresh: Config) -> None:
         """Apply settings live, changing brightness independently of the song colour."""
         with self._settings_lock:
             old = self.cfg
             self.cfg = replace(fresh)
+            if (fresh.spotify_client_id, fresh.spotify_client_secret, fresh.spotify_redirect_uri) != (
+                old.spotify_client_id, old.spotify_client_secret, old.spotify_redirect_uri
+            ):
+                self.spotify = SpotifyWatcher(fresh, open_browser=False)
+                self._rate_limited_until = 0.0
+                self._current_key = None
             if fresh.lights != old.lights:
                 self.lights = LightGroup(fresh.lights, fresh.fade_seconds, fresh.auto_turn_on)
                 self._current_key = None
@@ -131,6 +185,14 @@ class MusicMatch:
     def tick(self) -> float:
         self._reload_config()
         self._reload_color_cache()
+        remaining = self._rate_limited_until - time.monotonic()
+        if remaining > 0:
+            log.info(
+                "Spotify app quota exceeded; ~%.1f hours left. Or paste a new Client ID/secret "
+                "from https://developer.spotify.com/dashboard",
+                remaining / 3600,
+            )
+            return min(RATE_LIMIT_CHECK_SECONDS, remaining)
         if not self.cfg.sync_enabled:
             if not self._paused:
                 self._paused = True
@@ -151,10 +213,7 @@ class MusicMatch:
             self._last_active = now
             self._idle_applied = False
             self._on_playing(playing)
-            if playing.remaining_ms is not None:
-                until_end = playing.remaining_ms / 1000 + TRACK_END_SLACK_SECONDS
-                return max(0.5, min(self.cfg.poll_interval, until_end))
-            return self.cfg.poll_interval
+            return next_poll_seconds(playing.remaining_ms, self.cfg.poll_interval)
 
         if not self._idle_applied and now - self._last_active >= self.cfg.idle_after:
             self._on_idle()

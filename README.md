@@ -45,7 +45,7 @@ The computer running MusicMatch just needs to be on the **same Wi-Fi as your lig
 
 1. **Lights** — first launch searches the network. Switch off any you don't want. Hue: press the bridge button when asked. Govee / Yeelight: turn on **LAN Control** in their apps.
 2. **Spotify** — **Keys → Create an app on Spotify** (the account needs Premium). Set the Redirect URI MusicMatch shows (`http://127.0.0.1:8888/callback`), tick **Web API**, paste the Client ID and secret, **Connect**. Add other household accounts under User Management (max 5).
-3. **Play** something on Spotify. Lights follow within about a second.
+3. **Play** something on Spotify. Lights usually follow within a few seconds (up to about five if you skip a song).
 
 The window is resizable on Mac and Windows. The dashboard uses the available window width, including maximized and ultrawide screens, without a fixed aspect ratio or maximum content width. It stacks into one column in smaller windows and remains scrollable when the content is taller than the window. Resizing uses lightweight previews, with detailed artwork refreshed in the background after resizing stops. Use the scrollbars or mouse wheel / trackpad to reach all controls; Shift-scroll moves horizontally in very narrow windows.
 
