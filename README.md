@@ -45,7 +45,7 @@ The computer running MusicMatch just needs to be on the **same Wi-Fi as your lig
 
 1. **Lights** — first launch searches the network. Switch off any you don't want. Hue: press the bridge button when asked. Govee / Yeelight: turn on **LAN Control** in their apps.
 2. **Spotify** — **Keys → Create an app on Spotify** (the account needs Premium). Set the Redirect URI MusicMatch shows (`http://127.0.0.1:8888/callback`), tick **Web API**, paste the Client ID and secret, **Connect**. Add other household accounts under User Management (max 5).
-3. **Play** something on Spotify. Lights usually follow within a few seconds; quick skips right after a song starts are caught within about a second, while a skip later in a song can take up to about five.
+3. **Play** something on Spotify. Lights usually follow within a few seconds; quick skips right after a song starts are caught within about a second, while a skip later in a song can take up to about five. After a break, the first song can take up to about ten seconds.
 
 The window is resizable on Mac and Windows. The dashboard uses the available window width, including maximized and ultrawide screens, without a fixed aspect ratio or maximum content width. It stacks into one column in smaller windows and remains scrollable when the content is taller than the window. Resizing uses lightweight previews, with detailed artwork refreshed in the background after resizing stops. Use the scrollbars or mouse wheel / trackpad to reach all controls; Shift-scroll moves horizontally in very narrow windows.
 
@@ -57,7 +57,7 @@ Every push to main builds both apps in GitHub Actions, including signing and not
 
 ### Brightness and color boost
 
-Song changes keep each powered-on light's current brightness, including adjustments made in its own app or with a voice assistant. The Brightness slider explicitly changes that level; the saved level is also used when MusicMatch turns an off light on. Off lights stay off unless auto turn-on is enabled.
+While music is playing, each light keeps brightness adjustments made in its own app or with a voice assistant between songs. The Brightness slider explicitly changes that level; after lights were off, unreachable, or music stopped for the "When music stops" time, or MusicMatch restarts, the next song returns to the slider level. Off lights stay off unless auto turn-on is enabled.
 
 Color boost changes saturation, not the brightness setting. Highly saturated colors can still look less bright than white or pastel colors at the same level; this is separate from brightness being reset on a song change.
 

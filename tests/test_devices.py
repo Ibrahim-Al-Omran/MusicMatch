@@ -64,6 +64,7 @@ class Colour(unittest.TestCase):
             with self.subTest(current=current):
                 session = mock.Mock(is_on=True, rgb=current)
                 light = mock.Mock()
+                light.restore_level = False
                 light.device.native_transition = False
                 light.run.side_effect = lambda operation: operation(session)
                 group.lights = [light]
@@ -86,9 +87,72 @@ class Colour(unittest.TestCase):
         group = LightGroup([], 0, True)
         self.addCleanup(group._pool.shutdown)
         session = mock.Mock(is_on=False, rgb=(255, 0, 0))
-        group._apply(mock.Mock(), session, (0, 89, 0), preserve_brightness=True)
+        light = mock.Mock(restore_level=True)
+        group._apply(light, session, (0, 89, 0), preserve_brightness=True)
+        self.assertEqual(session.mock_calls, [
+            mock.call.set_rgb((0, 89, 0), 0),
+            mock.call.turn_on(),
+            mock.call.set_rgb((0, 89, 0), 0),
+        ])
+        self.assertFalse(light.restore_level)
+
+    def test_fresh_light_uses_requested_level_then_preserves_live_change(self):
+        group = LightGroup([], 0, False)
+        self.addCleanup(group._pool.shutdown)
+        session = mock.Mock(is_on=True, rgb=(128, 0, 0))
+        light = mock.Mock(restore_level=True)
+        light.device.native_transition = False
+        light.run.side_effect = lambda operation: operation(session)
+        group.lights = [light]
+        group.set_color((0, 89, 0), preserve_brightness=True)
+        self.assertEqual(session.set_rgb.call_args.args[0], (0, 89, 0))
+        self.assertFalse(light.restore_level)
+        session.rgb = (0, 255, 0)
+        group.set_color((89, 31, 51), preserve_brightness=True)
+        sent = session.set_rgb.call_args.args[0]
+        self.assertEqual(max(sent), 255)
+        self.assertNotEqual(sent, (89, 31, 51))
+        self.assertFalse(light.restore_level)
+
+    def test_seen_off_light_uses_requested_level_once_it_is_on(self):
+        group = LightGroup([], 0, False)
+        self.addCleanup(group._pool.shutdown)
+        session = mock.Mock(is_on=False, rgb=(128, 0, 0))
+        light = mock.Mock(restore_level=False)
+        light.device.native_transition = False
+        group._apply(light, session, (0, 89, 0), preserve_brightness=True)
+        session.set_rgb.assert_not_called()
+        session.turn_on.assert_not_called()
+        self.assertTrue(light.restore_level)
+        session.is_on = True
+        group._apply(light, session, (0, 89, 0), preserve_brightness=True)
         session.set_rgb.assert_called_once_with((0, 89, 0), 0)
-        session.turn_on.assert_called_once()
+
+    def test_failed_light_uses_requested_level_next_time(self):
+        group = LightGroup([], 0, False)
+        self.addCleanup(group._pool.shutdown)
+        session = mock.Mock(is_on=True, rgb=(128, 0, 0))
+        light = mock.Mock(restore_level=False)
+        light.device.native_transition = False
+        light.run.side_effect = lambda operation: operation(session)
+        group.lights = [light]
+        session.set_rgb.side_effect = RuntimeError("unreachable")
+        with self.assertLogs("musicmatch.lights", level="WARNING"):
+            group.set_color((0, 89, 0), preserve_brightness=True)
+        self.assertTrue(light.restore_level)
+        session.set_rgb.side_effect = None
+        session.set_rgb.reset_mock()
+        group.set_color((0, 89, 0), preserve_brightness=True)
+        self.assertEqual(session.set_rgb.call_args.args[0], (0, 89, 0))
+
+    def test_restore_brightness_flags_every_light(self):
+        group = LightGroup(["10.0.0.5", "10.0.0.6"], 0, False)
+        self.addCleanup(group._pool.shutdown)
+        self.assertTrue(all(light.restore_level for light in group.lights))
+        for light in group.lights:
+            light.restore_level = False
+        group.restore_brightness()
+        self.assertTrue(all(light.restore_level for light in group.lights))
 
     def test_song_colour_leaves_off_lights_alone(self):
         group = LightGroup([], 0, False)

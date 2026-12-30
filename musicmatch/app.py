@@ -35,6 +35,9 @@ TRACK_END_MIN_SECONDS = 3.0
 # Poll quickly right after a song changes so rapid skips are caught promptly.
 NEW_SONG_WINDOW_SECONDS = 5.0
 NEW_SONG_POLL_SECONDS = 1.0
+# With no music, poll this often, but only after this many seconds of silence: Spotify
+# can briefly report nothing playing between songs.
+NO_MUSIC_POLL_SECONDS = 10.0
 # Changing these means previously computed album colors are wrong.
 COLOR_SETTINGS = ("color_mode", "min_saturation", "neutral_color")
 PREFETCH_COUNT = 5
@@ -215,6 +218,9 @@ class MusicMatch:
         playing = self.spotify.now_playing()
 
         if playing and playing.is_playing:
+            if now - self._last_active >= self.cfg.idle_after:
+                self.lights.restore_brightness()
+                self._current_key = None
             self._last_active = now
             self._idle_applied = False
             song_key = (playing.kind, playing.item_id)
@@ -228,6 +234,8 @@ class MusicMatch:
 
         if not self._idle_applied and now - self._last_active >= self.cfg.idle_after:
             self._on_idle()
+        if now - self._last_active >= NO_MUSIC_POLL_SECONDS:
+            return max(self.cfg.poll_interval, NO_MUSIC_POLL_SECONDS)
         return self.cfg.poll_interval
 
     def _read_mtime(self) -> float | None:

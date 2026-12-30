@@ -141,6 +141,39 @@ class SongBrightnessTests(unittest.TestCase):
             clock[0] = 105.0
             self.assertEqual(self.engine.tick(), 5.0)
 
+    def test_tick_after_idle_gap_restores_level_and_resends_song(self):
+        self._start_polling_engine()
+        del self.engine._on_playing
+        self.engine.cfg = replace(self.engine.cfg, idle_after=60)
+        self.engine.spotify.now_playing.return_value = replace(self.song, remaining_ms=120_000)
+        self.engine._current_key = app.cache_key(self.song)
+        self.engine._song_key = (self.song.kind, self.song.item_id)
+        self.engine._song_seen_at = 100.0
+        self.engine._last_active = 100.0
+        clock = [110.0]
+        with mock.patch.object(app, "compute_color", return_value=((255, 90, 0), "test")), \
+             mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.engine.tick()
+            self.engine.lights.restore_brightness.assert_not_called()
+            self.engine.lights.set_color.assert_not_called()
+            self.assertEqual(self.engine._current_key, app.cache_key(self.song))
+            clock[0] = 170.0
+            self.engine.tick()
+        self.engine.lights.restore_brightness.assert_called_once()
+        self.engine.lights.set_color.assert_called_once_with((89, 31, 0), preserve_brightness=True)
+
+    def test_no_music_polls_slower_after_a_break(self):
+        self._start_polling_engine()
+        self.engine.spotify.now_playing.return_value = None
+        self.engine._last_active = 100.0
+        clock = [105.0]
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(self.engine.tick(), 5.0)
+            clock[0] = 110.0
+            self.assertEqual(self.engine.tick(), 10.0)
+            self.engine.spotify.now_playing.return_value = replace(self.song, remaining_ms=120_000)
+            self.assertEqual(self.engine.tick(), 1.0)
+
     def test_next_poll_seconds_helpers(self):
         self.assertEqual(app.next_poll_seconds(None, 5.0), 5.0)
         self.assertEqual(app.next_poll_seconds(120_000, 5.0), 5.0)

@@ -24,6 +24,8 @@ class Light:
         self.device = devices.make(entry)
         self.label = devices.describe(entry)
         self._lock = threading.Lock()
+        # Next song uses the slider level instead of the light's live level.
+        self.restore_level = True
 
     def run(self, fn):
         """Call fn(session) on a fresh session with the light."""
@@ -44,6 +46,10 @@ class LightGroup:
         self.fade_seconds = fade_seconds
         self.auto_turn_on = auto_turn_on
         self._pool = ThreadPoolExecutor(max_workers=max(1, min(16, len(self.lights))))
+
+    def restore_brightness(self) -> None:
+        for light in self.lights:
+            light.restore_level = True
 
     def set_color(self, rgb: RGB, *, preserve_brightness: bool = False) -> None:
         self._each(lambda light: light.run(
@@ -85,19 +91,25 @@ class LightGroup:
             try:
                 fut.result()
             except Exception as exc:
+                light.restore_level = True
                 log.warning("light %s unreachable: %s", light.label, exc)
 
     def _apply(self, light: Light, s, target: RGB, preserve_brightness: bool = False) -> None:
         if s.is_on:
-            if preserve_brightness and max(target):
+            if preserve_brightness and not light.restore_level and max(target):
                 peak = max(s.rgb)
                 if peak:
                     target = tuple(round(channel * peak / max(target)) for channel in target)
             self._fade(light, s, target)
+            light.restore_level = False
         elif self.auto_turn_on:
             s.set_rgb(target, 0)
             s.turn_on()
+            # Some controllers show an old saved colour at power-on.
+            s.set_rgb(target, 0)
+            light.restore_level = False
         else:
+            light.restore_level = True
             log.debug("light %s is off, leaving it alone", light.label)
 
     def _fade(self, light: Light, s, target: RGB) -> None:
