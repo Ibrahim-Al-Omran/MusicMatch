@@ -17,7 +17,7 @@ def cmd_discover(args) -> int:
     print(f"Scanning your network for {', '.join(devices.BRANDS)} lights...")
     found, unpaired = devices.discover(timeout=args.timeout, hue_keys=cfg.hue_keys if cfg else {})
     for bridge in unpaired:
-        print(f"  Philips Hue bridge at {bridge['host']}: pair it from the app (Search again, then press its button)")
+        print(f"  Philips Hue bridge at {bridge['host']}: pair it from the app (Search, then press its button)")
     if not found:
         print(
             "No lights found. Make sure this computer is on the same Wi-Fi as the lights "

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import webbrowser
 from dataclasses import replace
 from tkinter import colorchooser, messagebox
@@ -26,7 +27,6 @@ from .config import (
     LOG_PATH,
     RESOURCES,
     TOKEN_CACHE_PATH,
-    RGB,
     Config,
     ConfigError,
     load_config,
@@ -40,8 +40,6 @@ SAVE_DELAY_MS = 400
 TICK_MS = 150  # how quickly the window reflects a song change (the lights don't wait on it)
 HIDDEN_TICK_MS = 1000
 LIVENESS_CHECK_S = 3
-CARD_W = 344
-GAP = 16
 RESIZE_FRAME_MS = 16
 RESIZE_SETTLE_MS = 150
 GUI_LOCK_PATH = DATA_DIR / ".musicmatch_gui.lock"
@@ -58,12 +56,17 @@ def _blank_placeholder(value: str) -> str:
     return "" if value.startswith("PASTE_") else value
 
 
-def dashboard_layout(viewport_width: int, scale: float) -> tuple[int, int, int]:
-    available = max(round(CARD_W * scale), viewport_width - round(40 * scale))
-    columns = 2 if available >= round((CARD_W * 2 + GAP) * scale) else 1
-    width = available
-    card_width = (width - round(GAP * scale) * (columns - 1)) // columns
-    return columns, width, card_width
+def window_layout(width: int, height: int, scale: float) -> tuple[bool, int, int]:
+    compact = width < 720 * scale
+    if compact:
+        stage_width = width
+        pane = width
+    else:
+        stage_width = round(min(max(0.36 * width, 288 * scale),
+                                max(288 * scale, height - 236 * scale)))
+        pane = width - stage_width
+    columns = 2 if (pane - 48 * scale - 12) >= (2 * 320 + 40) * scale else 1
+    return compact, int(stage_width), columns
 
 
 class QueueLogHandler(logging.Handler):
@@ -86,9 +89,8 @@ class App:
         self._layout_job = None
         self._layout_finish_job = None
         self._layout_size = None
+        self._settings_columns = None
         self._config_mtime = self._read_mtime()
-        self.accent = w.DEFAULT_ACCENT
-        self._accented: list = []
         self._track_key: str | None = None
         self._track_color = None
         self._cover: Image.Image | None = None
@@ -98,25 +100,64 @@ class App:
         self._ticks = 0
         self._bg_running: bool | None = None
         self._update: updates.Update | None = None
+        self._scanning = False
+        self._last_message = None
+        self._measure_fonts: dict[str, tkfont.Font] = {}
+        self.lights_holder = None
+        self._search_button = None
+        self.wait_stepper = None
+        self.idle_well = None
+        self.neutral_well = None
+        self.keys_button = None
+        self.keys_card = None
+        self._spotify_row = None
+        self._bg_row = None
+        self.bg_btn = None
+        self._keys_button_text = None
+        self._first_run_order = False
 
         self.s = w.scale_factor(root)
         family = w.font_family(root)
         k = 1.3 if sys.platform == "darwin" else 1.0
+        title_family, title_weight = family, "bold"
+        if sys.platform == "win32":
+            try:
+                if "Segoe UI Semibold" in set(tkfont.families(root)):
+                    title_family, title_weight = "Segoe UI Semibold", "normal"
+            except tk.TclError:
+                pass
         self.fonts = {
-            "brand": (family, round(13 * k), "bold"),
-            "title": (family, round(15 * k), "bold"),
+            "title": (title_family, round(17 * k), title_weight),
+            "heading": (title_family, round(11 * k), title_weight),
             "body": (family, round(10 * k)),
             "small": (family, round(9 * k)),
-            "caps": (family, round(8 * k), "bold"),
         }
+
+        self.sync_var = tk.BooleanVar(value=self.cfg.sync_enabled)
+        self.brightness = tk.IntVar(value=self.cfg.brightness)
+        self.boost = tk.DoubleVar(value=self.cfg.min_saturation)
+        self.fade = tk.DoubleVar(value=self.cfg.fade_seconds)
+        self.mode = tk.StringVar(value=self.cfg.color_mode)
+        self.auto_on = tk.BooleanVar(value=self.cfg.auto_turn_on)
+        self.idle_action = tk.StringVar(value=self.cfg.idle_action)
+        self.idle_after = tk.IntVar(value=int(self.cfg.idle_after))
+        self.autostart = tk.BooleanVar(value=self.cfg.start_at_login)
+        self.client_id = tk.StringVar(value=_blank_placeholder(self.cfg.spotify_client_id))
+        self.client_secret = tk.StringVar(value=_blank_placeholder(self.cfg.spotify_client_secret))
+        self._keys_open = not self._has_keys()
+        self._spotify_status = ("Not connected", w.TEXT_2)
 
         root.title("MusicMatch")
         root.configure(bg=w.BG)
         root.resizable(True, True)
-        root.minsize(round(320 * self.s), round(240 * self.s))
+        root.minsize(round(380 * self.s), round(420 * self.s))
+        screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+        default_w = max(round(380 * self.s), min(round(1080 * self.s), screen_w - 100))
+        default_h = max(round(420 * self.s), min(round(640 * self.s), screen_h - 140))
+        self._default_size = (default_w, default_h)
+        root.geometry(f"{default_w}x{default_h}")
+
         self._build()
-        self.viewport.fit_content(max_width=max(320, root.winfo_screenwidth() - 100),
-                                  max_height=max(240, root.winfo_screenheight() - 180))
         _style_title_bar(root)
         _set_icon(root)
         logging.getLogger().addHandler(QueueLogHandler(self.events))
@@ -137,133 +178,90 @@ class App:
             root.after(400, self._discover)
         root.after(1000, self._check_updates)
 
+    def _has_keys(self) -> bool:
+        return bool(self.cfg.spotify_client_id and not self.cfg.spotify_client_id.startswith("PASTE_"))
+
     # ---------- layout ----------
 
     def _build(self) -> None:
         s, f = self.s, self.fonts
-        full_w = CARD_W * 2 + GAP
-        self.update_banner = tk.Frame(self.root, bg=w.CARD, padx=round(12 * s), pady=round(8 * s))
+        self.update_banner = tk.Frame(self.root, bg=w.BG, padx=round(12 * s), pady=round(8 * s))
         self.update_label = tk.Label(self.update_banner, text="", font=f["small"],
-                                     bg=w.CARD, fg=w.TEXT, anchor="w", justify="left")
-        download = w.PillButton(self.update_banner, s, "Download", f["small"],
-                                self._download_update, bg=w.CARD)
+                                     bg=w.BG, fg=w.TEXT, anchor="w", justify="left",
+                                     padx=0, pady=0, bd=0)
+        download = w.Button(self.update_banner, s, "Download", f["small"],
+                            self._download_update)
         download.pack(side="right", padx=(round(10 * s), 0))
         self.update_label.pack(side="left", fill="x", expand=True)
         self.update_label.bind("<Configure>", lambda event: self.update_label.configure(
             wraplength=max(1, event.width)))
-        self.viewport = w.ScrollableFrame(self.root, center_content=False)
-        self.viewport.pack(fill="both", expand=True)
-        main = self.main = tk.Frame(self.viewport.content, bg=w.BG, padx=round(20 * s), pady=round(16 * s))
-        main.pack()
 
-        # Header: wordmark + sync switch
-        header = tk.Canvas(main, width=round(full_w * s), height=round(40 * s), bg=w.BG, highlightthickness=0)
-        header.grid(row=0, column=0, columnspan=2, sticky="w")
-        self.brand_mark = header.create_image(0, round(18 * s), anchor="w")
-        header.create_text(round(24 * s), round(18 * s), text="MusicMatch", anchor="w", font=f["brand"], fill=w.TEXT)
-        self.header = header
-        self.sync_var = tk.BooleanVar(value=self.cfg.sync_enabled)
-        self.sync_toggle = self._accent(w.Toggle(header, s, self.sync_var, command=self._sync_toggled, bg=w.BG))
-        self._sync_window = header.create_window(round(full_w * s), round(18 * s), window=self.sync_toggle, anchor="e")
-        self.sync_lbl = header.create_text(round((full_w - 50) * s), round(18 * s), anchor="e",
-                                           font=f["body"], fill=w.TEXT_2, text="Off")
-        self._draw_brand_mark()
+        self.body = tk.Frame(self.root, bg=w.BG)
+        self.body.pack(fill="both", expand=True)
+        self.hero = self.stage = w.Stage(
+            self.body, s, f, self.brightness, self.sync_var,
+            self._commit_brightness, self._sync_toggled)
+        self.hero.set_sync_label("Sync lights with Spotify")
 
-        self.hero = w.Hero(main, s, full_w * s, f)
-        self.hero.grid(row=1, column=0, columnspan=2, pady=(round(6 * s), round(GAP * s)))
+        self.right = tk.Frame(self.body, bg=w.BG)
+        self.right.columnconfigure(0, weight=1)
+        self.right.rowconfigure(0, weight=1)
+        self.viewport = w.ScrollableFrame(self.right, center_content=False)
+        self.viewport.grid(row=0, column=0, sticky="nsew")
+        footer = tk.Frame(self.right, bg=w.BG)
+        footer.grid(row=1, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        footer.rowconfigure(1, minsize=round(self._font_for_measure(f["small"]).metrics("linespace") + 20 * s))
+        tk.Frame(footer, bg=w.HAIRLINE, height=max(1, round(s))).grid(row=0, column=0, sticky="ew")
+        self.status = tk.Label(footer, text="", font=f["small"], fg=w.TEXT_2, bg=w.BG,
+                               anchor="w", justify="left", padx=0, pady=0, bd=0)
+        self.status.grid(row=1, column=0, sticky="ew", padx=round(24 * s), pady=round(10 * s))
 
-        left = self.left_column = tk.Frame(main, bg=w.BG)
-        left.grid(row=2, column=0, sticky="n", padx=(0, round(GAP * s)))
-        right = self.right_column = tk.Frame(main, bg=w.BG)
-        right.grid(row=2, column=1, sticky="n")
+        self.settings = tk.Frame(self.viewport.content, bg=w.BG)
+        self.settings.pack(fill="both", expand=True, padx=round(24 * s),
+                           pady=(round(20 * s), round(24 * s)))
+        self._build_settings(window_layout(*self._default_size, s)[2])
+        self.body.bind("<Configure>", self._queue_layout, add="+")
+        self.root.after_idle(self._queue_layout)
 
-        # Light
-        self._section(left, "LIGHT")
-        card = w.Card(left, s, CARD_W * s)
-        self.brightness = tk.IntVar(value=self.cfg.brightness)
-        self.boost = tk.DoubleVar(value=self.cfg.min_saturation)
-        self.fade = tk.DoubleVar(value=self.cfg.fade_seconds)
-        self._value_labels: list = []
-        self._slider_row(card, "Brightness", self.brightness, 1, 100, 1,
-                         lambda v: f"{int(v)}%", on_release=self._brightness_released)
-        self._slider_row(card, "Color boost", self.boost, 0, 1, 0.05, lambda v: f"{float(v):.0%}")
-        self._slider_row(card, "Extra fade", self.fade, 0, 3, 0.1,
-                         lambda v: "Built-in" if float(v) < 0.05 else f"{float(v):.1f} s")
-        self.mode = tk.StringVar(value=self.cfg.color_mode)
-        y = card.row("Colors from", f["body"])
-        card.put(w.Segmented(card, s, [("Spotify", "spotify"), ("Vibrant", "vibrant"),
-                                       ("Dominant", "dominant")], self.mode, f["small"],
-                             command=self._changed, pad=9), (CARD_W - 10) * s, y)
-        y = card.row("Black & white covers", f["body"])
-        self.neutral_well = w.ColorWell(card, s, self.cfg.neutral_color, lambda: self._pick_color("neutral_color"))
-        card.put(self.neutral_well, (CARD_W - 12) * s, y)
-        self.auto_on = tk.BooleanVar(value=self.cfg.auto_turn_on)
-        y = card.row("Turn lights on with music", f["body"])
-        card.put(self._accent(w.Toggle(card, s, self.auto_on, command=self._changed)), (CARD_W - 12) * s, y)
-        card.finish()
-        card.pack(fill="x")
-
-        # Every light found on the network, each with its own switch
-        self._section(left, "YOUR LIGHTS")
-        self.lights_holder = tk.Frame(left, bg=w.BG)
-        self.lights_holder.pack(fill="x")
-        self._light_widgets: list = []
-        self._scanning = False
-        self._build_lights_card()
-
-        # When music stops
-        self._section(right, "WHEN MUSIC STOPS")
-        card = w.Card(right, s, CARD_W * s)
-        self.idle_action = tk.StringVar(value=self.cfg.idle_action)
-        y = card.row("Lights", f["body"])
-        card.put(w.Segmented(card, s, [("Keep color", "keep"), ("Turn off", "off"), ("Idle color", "color")],
-                             self.idle_action, f["small"], command=self._changed, pad=9),
-                 (CARD_W - 10) * s, y)
-        self.idle_after = tk.IntVar(value=int(self.cfg.idle_after))
-        y = card.row("After", f["body"])
-        card.put(w.Stepper(card, s, self.idle_after, IDLE_STEPS, _fmt_seconds, f["body"],
-                           command=self._changed), (CARD_W - 10) * s, y)
-        y = card.row("Idle color", f["body"])
-        self.idle_well = w.ColorWell(card, s, self.cfg.idle_color, lambda: self._pick_color("idle_color"))
-        card.put(self.idle_well, (CARD_W - 12) * s, y)
-        card.finish()
-        card.pack(fill="x")
-
-        # Setup
-        self._section(right, "SETUP")
-        card = self._setup_card = w.Card(right, s, CARD_W * s)
-        y = card.row("Lights", f["body"])
-        self.lights_text = card.create_text(78 * s, y, anchor="w", font=f["small"], fill=w.TEXT_2,
-                                            text=self._lights_text())
-        test_btn = w.PillButton(card, s, "Test", f["small"], self._test_lights)
-        card.put(test_btn, (CARD_W - 10) * s, y)
-        card.put(w.PillButton(card, s, "Find", f["small"], self._discover),
-                 (CARD_W - 16) * s - test_btn.w, y)
-        y = card.row("Spotify", f["body"])
-        self.spotify_text = card.create_text(78 * s, y, anchor="w", font=f["small"], fill=w.TEXT_3,
-                                             text="Not connected")
-        card.put(w.PillButton(card, s, "Keys", f["small"], self._toggle_keys), (CARD_W - 10) * s, y)
-        y = card.row("Background", f["body"])
-        self.bg_text = card.create_text(98 * s, y, anchor="w", font=f["small"], fill=w.TEXT_3, text="Checking...")
-        self.bg_btn = w.PillButton(card, s, "Start", f["small"], self._toggle_background)
-        card.put(self.bg_btn, (CARD_W - 10) * s, y)
-        self.autostart = tk.BooleanVar(value=self.cfg.start_at_login)
-        y = card.row("Start at login", f["body"])
-        login_toggle = self._accent(w.Toggle(card, s, self.autostart, command=self._login_toggled))
-        card.put(login_toggle, (CARD_W - 12) * s, y)
-        if not autostart.supported():
-            login_toggle.unbind("<Button-1>")
-        card.finish()
-        card.pack(fill="x")
-
-        self.keys_card = self._build_keys_card(right)
-        if not (self.cfg.spotify_client_id and not self.cfg.spotify_client_id.startswith("PASTE_")):
-            self._toggle_keys()
-
-        self.status = tk.Label(main, text="", font=f["small"], fg=w.TEXT_3, bg=w.BG,
-                               anchor="w", justify="left", wraplength=round(full_w * s))
-        self.status.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(round(14 * s), 0))
-        self.viewport.canvas.bind("<Configure>", self._queue_layout, add="+")
+    def _build_settings(self, columns: int) -> None:
+        s = self.s
+        for child in self.settings.winfo_children():
+            child.destroy()
+        self._light_widgets = []
+        self._settings_columns = columns
+        first_run = not self._has_keys()
+        self._first_run_order = first_run
+        self.settings.columnconfigure(0, weight=1, uniform="settings")
+        if columns == 2:
+            self.settings.columnconfigure(1, weight=1, uniform="settings")
+            left = tk.Frame(self.settings, bg=w.BG)
+            left.grid(row=0, column=0, sticky="new", padx=(0, round(20 * s)))
+            right = tk.Frame(self.settings, bg=w.BG)
+            right.grid(row=0, column=1, sticky="new", padx=(round(20 * s), 0))
+            self.left_column, self.right_column = left, right
+            if first_run:
+                self._build_connection_section(left)
+                self._build_lights_section(left)
+                self._build_color_section(right)
+                self._build_music_section(right)
+            else:
+                self._build_lights_section(left)
+                self._build_color_section(left)
+                self._build_music_section(right)
+                self._build_connection_section(right)
+        else:
+            self.settings.columnconfigure(1, weight=0, uniform="")
+            column = tk.Frame(self.settings, bg=w.BG)
+            column.grid(row=0, column=0, sticky="new")
+            self.left_column = self.right_column = column
+            order = (self._build_connection_section, self._build_lights_section,
+                     self._build_color_section, self._build_music_section) if first_run else (
+                     self._build_lights_section, self._build_color_section,
+                     self._build_music_section, self._build_connection_section)
+            for build in order:
+                build(column)
+        self.viewport.canvas.after_idle(self.viewport._sync_content)
 
     def _queue_layout(self, _event=None) -> None:
         if self._layout_job is None:
@@ -271,25 +269,39 @@ class App:
 
     def _resize_layout(self) -> None:
         self._layout_job = None
-        layout = dashboard_layout(self.viewport.canvas.winfo_width(), self.s)
-        if layout == self._layout_size:
+        width = self.body.winfo_width()
+        height = self.body.winfo_height()
+        if width <= 1 or height <= 1:
             return
-        self._layout_size = layout
-        columns, width, card_width = layout
-        gap = round(GAP * self.s)
-        self.main.columnconfigure(0, weight=1, minsize=card_width + (gap if columns == 2 else 0))
-        self.main.columnconfigure(1, weight=1 if columns == 2 else 0,
-                                  minsize=card_width if columns == 2 else 0)
-        self.left_column.grid_configure(row=2, column=0, sticky="new",
-                                        padx=(0, gap if columns == 2 else 0))
-        self.right_column.grid_configure(row=2 if columns == 2 else 3,
-                                         column=1 if columns == 2 else 0, sticky="new")
-        self.status.grid_configure(row=4 if columns == 1 else 3)
-        self.status.configure(wraplength=width)
-        self.header.configure(width=width)
-        self.header.coords(self._sync_window, width, round(18 * self.s))
-        self.header.coords(self.sync_lbl, width - round(50 * self.s), round(18 * self.s))
-        self.hero.resize(width)
+        layout = window_layout(width, height, self.s)
+        key = (layout, width, height)
+        if key == self._layout_size:
+            return
+        self._layout_size = key
+        compact, stage_width, columns = layout
+        pane_width = width if compact else width - stage_width
+        if compact:
+            self.stage.grid_configure(row=0, column=0, sticky="ew")
+            self.right.grid_configure(row=1, column=0, sticky="nsew")
+            self.body.columnconfigure(0, weight=1, minsize=0)
+            self.body.columnconfigure(1, weight=0, minsize=0)
+            self.body.rowconfigure(0, weight=0, minsize=round(196 * self.s))
+            self.body.rowconfigure(1, weight=1, minsize=0)
+            stage_height = round(196 * self.s)
+        else:
+            self.stage.grid_configure(row=0, column=0, sticky="nsew")
+            self.right.grid_configure(row=0, column=1, sticky="nsew")
+            self.body.columnconfigure(0, weight=0, minsize=stage_width)
+            self.body.columnconfigure(1, weight=1, minsize=0)
+            self.body.rowconfigure(0, weight=1, minsize=0)
+            self.body.rowconfigure(1, weight=0, minsize=0)
+            stage_height = height
+        self.hero.resize(stage_width, stage_height, compact)
+        if columns != self._settings_columns:
+            self._build_settings(columns)
+        content_width = max(1, pane_width - 12)
+        self.viewport.canvas.itemconfigure(self.viewport._window, width=content_width)
+        self.status.configure(wraplength=max(1, pane_width - round(48 * self.s)))
         self._schedule_resize_finish()
 
     def _schedule_resize_finish(self) -> None:
@@ -299,88 +311,301 @@ class App:
 
     def _finish_resize(self) -> None:
         self._layout_finish_job = None
-        key, color = self._track_key, self._track_color
-        cover = self._cover if key else None
-        width = self.hero.W
+        self.hero.finish_resize()
 
-        def work():
-            artwork = self.hero.compose(color if key else None, cover, width=width)
-            self.events.put(("hero", (key, color, cover, artwork)))
+    # ---------- sections ----------
 
-        self._background(work)
+    def _section(self, parent, title: str, buttons=()) -> tk.Frame:
+        s = self.s
+        top = 28 if parent.winfo_children() else 0
+        heading = tk.Frame(parent, bg=w.BG, height=round(34 * s))
+        heading.pack(fill="x", pady=(round(top * s), round(6 * s)))
+        heading.pack_propagate(False)
+        tk.Label(heading, text=title, font=self.fonts["heading"], fg=w.TEXT, bg=w.BG,
+                 anchor="w", padx=0, pady=0, bd=0).pack(side="left")
+        rows = tk.Frame(parent, bg=w.BG)
+        rows.pack(fill="x")
+        rows.buttons = {}
+        for text, command in reversed(list(buttons)):
+            button = w.Button(heading, s, text, self.fonts["small"], command)
+            button.pack(side="right", padx=(round(8 * s), 0))
+            rows.buttons[text] = button
+        return rows
+
+    def _row(self, rows, label: str, detail: str | None = None) -> tk.Frame:
+        s = self.s
+        height = 54 if detail is not None else 44
+        row = tk.Frame(rows, bg=w.BG, height=round(height * s))
+        row.pack(fill="x")
+        row.pack_propagate(False)
+        hair = tk.Frame(row, bg=w.HAIRLINE, height=max(1, round(s)))
+        hair.pack(side="top", fill="x", padx=(0, round(3 * s)))
+        row._hair = hair
+        if detail is not None:
+            left = tk.Frame(row, bg=w.BG)
+            left.pack(side="left")
+            first = tk.Label(left, text=label, font=self.fonts["body"], fg=w.TEXT, bg=w.BG,
+                             anchor="w", justify="left", padx=0, pady=0, bd=0)
+            first.pack(anchor="w")
+            second = tk.Label(left, text=detail, font=self.fonts["small"], fg=w.TEXT_2, bg=w.BG,
+                              anchor="w", justify="left", padx=0, pady=0, bd=0)
+            second.pack(anchor="w")
+            row._left = left
+            row._labels = [first, second]
+        else:
+            first = tk.Label(row, text=label, font=self.fonts["body"], fg=w.TEXT, bg=w.BG,
+                             anchor="w", justify="left", padx=0, pady=0, bd=0)
+            first.pack(side="left")
+            row._left = first
+            row._labels = [first]
+        for text_label in row._labels:
+            text_label._full_text = text_label.cget("text")
+            measure_font = self._font_for_measure(text_label.cget("font"))
+            text_label.config(text=w.fit_text(text_label._full_text, measure_font,
+                                              round(240 * s)))
+        row.bind("<Configure>", lambda _event, widget=row: self._fit_row(widget), add="+")
+        return row
+
+    def _font_for_measure(self, font) -> tkfont.Font:
+        key = str(font)
+        if key not in self._measure_fonts:
+            self._measure_fonts[key] = tkfont.Font(font=font)
+        return self._measure_fonts[key]
+
+    @staticmethod
+    def _padx_total(value) -> float:
+        parts = str(value).replace("(", " ").replace(")", " ").replace(",", " ").split()
+        total = 0.0
+        for part in parts:
+            try:
+                total += float(part)
+            except ValueError:
+                pass
+        return total
+
+    def _fit_row(self, row) -> None:
+        width = row.winfo_width()
+        if width <= 1:
+            width = round(320 * self.s)
+        left = row._left
+        reserved = 0.0
+        for child in row.winfo_children():
+            if child is row._hair or child is left:
+                continue
+            try:
+                info = child.pack_info()
+                reserved += child.winfo_reqwidth() + self._padx_total(info.get("padx", 0))
+            except tk.TclError:
+                continue
+        avail = max(round(24 * self.s), width - reserved - round(16 * self.s))
+        for label in row._labels:
+            shown = w.fit_text(label._full_text, self._font_for_measure(label.cget("font")), avail)
+            if label.cget("text") != shown:
+                label.config(text=shown)
+
+    def _set_detail(self, row, text: str, color: str | None = None) -> None:
+        label = row._labels[1]
+        label._full_text = text
+        if color is not None:
+            label.config(fg=color)
+        row.after_idle(lambda: self._fit_row(row))
+
+    def _build_lights_section(self, parent) -> None:
+        rows = self._section(parent, "Lights", [("Flash", self._test_lights), ("Search", self._discover)])
+        self.lights_holder = rows
+        self._search_button = rows.buttons.get("Search")
+        self._light_widgets = []
+        self._build_lights_card()
+
+    def _build_color_section(self, parent) -> None:
+        s, f = self.s, self.fonts
+        rows = self._section(parent, "Color")
+        row = self._row(rows, "Pick from")
+        self.mode_seg = w.Segmented(row, s, [("Spotify", "spotify"), ("Vibrant", "vibrant"),
+                                             ("Dominant", "dominant")], self.mode, f["small"],
+                                    command=self._changed)
+        self.mode_seg.pack(side="right", padx=(round(12 * s), 0))
+        self._slider_row(rows, "Boost", self.boost, 0, 1, 0.05, lambda v: f"{float(v):.0%}")
+        self._slider_row(rows, "Fade", self.fade, 0, 3, 0.1,
+                         lambda v: "Off" if float(v) < 0.05 else f"{float(v):.1f} s")
+        row = self._row(rows, "Black and white covers")
+        self.neutral_well = w.ColorWell(row, s, self.cfg.neutral_color,
+                                        lambda: self._pick_color("neutral_color"))
+        self.neutral_well.pack(side="right", padx=(round(12 * s), 0))
+
+    def _slider_row(self, rows, label: str, var, lo, hi, step, fmt, on_release=None) -> None:
+        s, f = self.s, self.fonts
+        row = tk.Frame(rows, bg=w.BG, height=round(44 * s))
+        row.pack(fill="x")
+        row.pack_propagate(False)
+        tk.Frame(row, bg=w.HAIRLINE, height=max(1, round(s))).pack(
+            side="top", fill="x", padx=(0, round(3 * s)))
+        label_frame = tk.Frame(row, bg=w.BG, width=round(104 * s))
+        label_frame.pack(side="left", fill="y")
+        label_frame.pack_propagate(False)
+        tk.Label(label_frame, text=label, font=f["body"], fg=w.TEXT, bg=w.BG,
+                 anchor="w", padx=0, pady=0, bd=0).pack(fill="both", expand=True)
+        value_frame = tk.Frame(row, bg=w.BG, width=round(52 * s))
+        value_frame.pack(side="right", fill="y", padx=(0, round(3 * s)))
+        value_frame.pack_propagate(False)
+        value_label = tk.Label(value_frame, text=fmt(var.get()), font=f["small"], fg=w.TEXT_2,
+                               bg=w.BG, anchor="e", padx=0, pady=0, bd=0)
+        value_label.pack(fill="both", expand=True)
+        trace_id = var.trace_add("write", lambda *_: value_label.config(text=fmt(var.get())))
+
+        def untrace(_event=None):
+            try:
+                var.trace_remove("write", trace_id)
+            except (tk.TclError, ValueError):
+                pass
+
+        value_label.bind("<Destroy>", untrace, add="+")
+
+        def released():
+            self._changed()
+            if on_release:
+                on_release()
+
+        slider = w.Slider(row, s, round(10 * s), var, lo, hi, step, on_release=released)
+        slider.pack(side="left", fill="x", expand=True,
+                    padx=(round(12 * s), round(12 * s)))
+
+    def _build_music_section(self, parent) -> None:
+        s, f = self.s, self.fonts
+        rows = self._section(parent, "Music starts and stops")
+        row = self._row(rows, "Turn lights on when music starts")
+        w.Toggle(row, s, self.auto_on, command=self._changed).pack(side="right", padx=(round(12 * s), 0))
+        row = self._row(rows, "When music stops")
+        self.idle_seg = w.Segmented(row, s, [("Keep", "keep"), ("Turn off", "off"), ("Idle color", "color")],
+                                    self.idle_action, f["small"], command=self._idle_action_changed)
+        self.idle_seg.pack(side="right", padx=(round(12 * s), 0))
+        row = self._row(rows, "Wait before that")
+        self.wait_stepper = w.Stepper(row, s, self.idle_after, IDLE_STEPS, _fmt_seconds, f["body"],
+                                      command=self._changed)
+        self.wait_stepper.pack(side="right", padx=(round(12 * s), 0))
+        row = self._row(rows, "Idle color")
+        self.idle_well = w.ColorWell(row, s, self.cfg.idle_color, lambda: self._pick_color("idle_color"))
+        self.idle_well.pack(side="right", padx=(round(12 * s), 0))
+        self._sync_idle_controls()
+
+    def _sync_idle_controls(self) -> None:
+        self.wait_stepper.set_enabled(self.idle_action.get() != "keep")
+        self.idle_well.set_enabled(self.idle_action.get() == "color")
+
+    def _idle_action_changed(self) -> None:
+        self._sync_idle_controls()
+        self._changed()
+
+    def _build_connection_section(self, parent) -> None:
+        s, f = self.s, self.fonts
+        rows = self._section(parent, "Connection")
+        spotify_text, spotify_color = self._spotify_status
+        self._spotify_row = self._row(rows, "Spotify", spotify_text)
+        self._set_detail(self._spotify_row, spotify_text, spotify_color)
+        button_text = "Change keys" if self._has_keys() else "Add keys"
+        self._keys_button_text = button_text
+        self.keys_button = w.Button(self._spotify_row, s, button_text, f["small"], self._toggle_keys)
+        self.keys_button.pack(side="right", padx=(round(12 * s), 0))
+        self.keys_card = self._build_keys_card(rows)
+        if self._keys_open:
+            self.keys_card.pack(fill="x", after=self._spotify_row)
+        self._bg_row = self._row(rows, "Keep syncing in the background", self._bg_text())
+        self.bg_btn = w.Button(self._bg_row, s, "Stop" if self._bg_running else "Start",
+                               f["small"], self._toggle_background)
+        self.bg_btn.pack(side="right", padx=(round(12 * s), 0))
+        row = self._row(rows, "Start at login")
+        login_toggle = w.Toggle(row, s, self.autostart, command=self._login_toggled)
+        login_toggle.pack(side="right", padx=(round(12 * s), 0))
+        if not autostart.supported():
+            login_toggle.set_enabled(False)
+
+    def _bg_text(self) -> str:
+        return "Running, also when this window is closed" if self._bg_running else "Stopped"
+
+    def _entry_row(self, parent, label: str, var: tk.StringVar, show: str) -> None:
+        s, f = self.s, self.fonts
+        row = tk.Frame(parent, bg=w.BG)
+        row.pack(fill="x", pady=(0, round(8 * s)))
+        tk.Label(row, text=label, font=f["small"], fg=w.TEXT_2, bg=w.BG,
+                 anchor="w", padx=0, pady=0, bd=0).pack(fill="x", pady=(0, round(4 * s)))
+        border = tk.Frame(row, bg=w.CONTROL, highlightthickness=1,
+                          highlightbackground=w.CONTROL_HI, highlightcolor=w.CONTROL_HI)
+        border.pack(fill="x", padx=(0, round(3 * s)))
+        pad = round(6 * s)
+        entry = tk.Entry(border, textvariable=var, show=show, font=f["body"], bg=w.CONTROL,
+                         fg=w.TEXT, insertbackground=w.TEXT, relief="flat", bd=0,
+                         highlightthickness=0, selectbackground=w.TEXT, selectforeground=w.BG)
+        entry.pack(fill="x", padx=pad, pady=pad)
+        entry.bind("<FocusIn>", lambda _event: border.configure(highlightbackground=w.TEXT))
+        entry.bind("<FocusOut>", lambda _event: border.configure(highlightbackground=w.CONTROL_HI))
 
     def _build_keys_card(self, parent) -> tk.Frame:
         s, f = self.s, self.fonts
         holder = tk.Frame(parent, bg=w.BG)
-        card = w.Card(holder, s, CARD_W * s)
-        y = card.row()
-        link = card.create_text(14 * s, y, anchor="w", text="1. Create an app on Spotify  ↗",
-                                font=f["small"], fill=w.TEXT)
-        card.tag_bind(link, "<Button-1>", lambda _e: webbrowser.open(DASHBOARD_URL))
-        card.tag_bind(link, "<Enter>", lambda _e: card.config(cursor="hand2"))
-        card.tag_bind(link, "<Leave>", lambda _e: card.config(cursor=""))
-        card.create_text((CARD_W - 14) * s, y, anchor="e", text="needs Spotify Premium",
-                         font=f["small"], fill=w.TEXT_3)
-        y = card.row()
+        form = tk.Frame(holder, bg=w.BG)
+        form.pack(fill="x", pady=(round(4 * s), 0))
+
+        line = tk.Frame(form, bg=w.BG)
+        line.pack(fill="x", pady=(0, round(6 * s)))
+        tk.Label(line, text="1. Create an app on ", font=f["small"], fg=w.TEXT_2,
+                 bg=w.BG, padx=0, pady=0, bd=0).pack(side="left")
+        w.TextLink(line, "Spotify's developer site", lambda: webbrowser.open(DASHBOARD_URL),
+                   f["small"]).pack(side="left")
+        tk.Label(line, text=" (needs Premium)", font=f["small"], fg=w.TEXT_2,
+                 bg=w.BG, padx=0, pady=0, bd=0).pack(side="left")
+
+        step = tk.Frame(form, bg=w.BG)
+        step.pack(fill="x", pady=(0, round(6 * s)))
+        tk.Label(step, text="2. Give it this redirect address:", font=f["small"], fg=w.TEXT_2,
+                 bg=w.BG, anchor="w", padx=0, pady=0, bd=0).pack(fill="x")
+        redirect_row = tk.Frame(step, bg=w.BG)
+        redirect_row.pack(fill="x", pady=(round(2 * s), 0))
         redirect = self.cfg.spotify_redirect_uri
-        card.create_text(14 * s, y, anchor="w", font=f["small"], fill=w.TEXT_2,
-                         text=f"2. Redirect URI  {redirect}")
-        card.put(w.PillButton(card, s, "Copy", f["small"], lambda: self._copy(redirect)), (CARD_W - 10) * s, y)
-        self.client_id = tk.StringVar(value=_blank_placeholder(self.cfg.spotify_client_id))
-        self.client_secret = tk.StringVar(value=_blank_placeholder(self.cfg.spotify_client_secret))
-        for label, var, show in (("Client ID", self.client_id, ""), ("Secret", self.client_secret, "•")):
-            y = card.row(label, f["body"])
-            entry = tk.Entry(card, textvariable=var, show=show, font=f["small"], width=26,
-                             bg=w.CONTROL, fg=w.TEXT, insertbackground=w.TEXT, relief="flat",
-                             highlightthickness=1, highlightbackground=w.CONTROL,
-                             highlightcolor=w.CONTROL_HI)
-            card.put(entry, (CARD_W - 12) * s, y)
-        y = card.row()
-        card.create_text(14 * s, y, anchor="w", text="3. Paste its keys above, then",
-                         font=f["small"], fill=w.TEXT_2)
-        card.put(self._accent(w.PillButton(card, s, "Connect", f["small"], self._connect_spotify,
-                                           primary=True)), (CARD_W - 10) * s, y)
-        card.finish()
-        card.pack(fill="x", pady=(round(10 * s), 0))
+        w.Button(redirect_row, s, "Copy", f["small"], lambda: self._copy(redirect)).pack(
+            side="right", padx=(round(8 * s), 0))
+        tk.Label(redirect_row, text=redirect, font=f["small"], fg=w.TEXT, bg=w.BG,
+                 anchor="w", padx=0, pady=0, bd=0).pack(side="left", fill="x", expand=True)
+
+        tk.Label(form, text="3. Paste its keys here:", font=f["small"], fg=w.TEXT_2, bg=w.BG,
+                 anchor="w", padx=0, pady=0, bd=0).pack(fill="x", pady=(0, round(6 * s)))
+        self._entry_row(form, "Client ID", self.client_id, "")
+        self._entry_row(form, "Client secret", self.client_secret, "•")
+        w.Button(form, s, "Connect", f["small"], self._connect_spotify, primary=True).pack(
+            anchor="e", pady=(round(6 * s), round(10 * s)))
         return holder
 
     def _build_lights_card(self) -> None:
-        s, f = self.s, self.fonts
-        for widget in self._light_widgets:
-            if widget in self._accented:
-                self._accented.remove(widget)
-        for child in self.lights_holder.winfo_children():
+        s = self.s
+        holder = self.lights_holder
+        for child in holder.winfo_children():
             child.destroy()
         self._light_widgets = []
-
-        card = w.Card(self.lights_holder, s, CARD_W * s)
         entries = [devices.normalize(e) for e in self.cfg.lights]
         for i, entry in enumerate(entries):
             name = entry.get("name") or devices.DRIVERS[entry["type"]].brand
-            y = card.row(name if len(name) <= 22 else name[:21] + "…", f["body"])
             brand = devices.DRIVERS[entry["type"]].brand
-            detail = entry["host"] if name.startswith(brand) else f"{brand} · {entry['host']}"
-            card.create_text((CARD_W - 64) * s, y, anchor="e", font=f["small"], fill=w.TEXT_3, text=detail)
+            detail = entry["host"] if name.startswith(brand) else f"{brand}, {entry['host']}"
+            row = self._row(holder, name, detail)
             var = tk.BooleanVar(value=entry.get("enabled", True))
-            toggle = w.Toggle(card, s, var, command=lambda i=i, v=var: self._light_toggled(i, v.get()),
-                              accent=self.accent)
-            self._light_widgets.append(self._accent(toggle))
-            card.put(toggle, (CARD_W - 12) * s, y)
-        y = card.row()
-        hint = ("Searching your network..." if self._scanning else
-                "No lights found yet" if not entries else "Switch off any you don't want synced")
-        card.create_text(14 * s, y, anchor="w", font=f["small"], fill=w.TEXT_3, text=hint)
-        find = w.PillButton(card, s, "Search again" if entries else "Find lights", f["small"], self._discover)
-        self._light_widgets.append(find)
-        card.put(find, (CARD_W - 10) * s, y)
-        card.finish()
-        card.pack(fill="x")
+            toggle = w.Toggle(row, s, var, command=lambda i=i, v=var: self._light_toggled(i, v.get()))
+            toggle.pack(side="right", padx=(round(12 * s), 0))
+            self._light_widgets.append(toggle)
+        if self._scanning:
+            self._text_row(holder, "Searching your network...")
+        elif not entries:
+            self._text_row(holder, "No lights yet. Search looks for lights on your Wi-Fi.")
+        self._search_button.set_enabled(not self._scanning)
+        self.viewport.canvas.after_idle(self.viewport._sync_content)
+
+    def _text_row(self, parent, text: str) -> None:
+        row = self._row(parent, text)
+        row._labels[0].config(fg=w.TEXT_2)
+        self._fit_row(row)
 
     def _light_toggled(self, index: int, on: bool) -> None:
         lights = [devices.normalize(e) for e in self.cfg.lights]
         lights[index] = {**lights[index], "enabled": on}
         self.cfg = replace(self.cfg, lights=lights)
-        self._refresh_lights_text()
         self._changed()
 
     def _copy(self, text: str) -> None:
@@ -388,42 +613,19 @@ class App:
         self.root.clipboard_append(text)
         self._set_status(f"Copied {text}")
 
-    def _section(self, parent, text: str) -> None:
-        top = 18 if parent.winfo_children() else 4
-        tk.Label(parent, text=text, font=self.fonts["caps"], fg=w.TEXT_3, bg=w.BG).pack(
-            anchor="w", padx=round(14 * self.s), pady=(round(top * self.s), round(6 * self.s)))
-
-    def _slider_row(self, card: w.Card, label, var, lo, hi, step, fmt, on_release=None) -> None:
-        s = self.s
-        y = card.row(label, self.fonts["body"])
-        value_id = card.create_text((CARD_W - 14) * s, y, anchor="e", font=self.fonts["small"],
-                                    fill=w.TEXT_2, text=fmt(var.get()))
-        refresh = lambda *_: card.itemconfig(value_id, text=fmt(var.get()))  # noqa: E731
-        var.trace_add("write", refresh)
-
-        def released():
-            self._changed()
-            if on_release:
-                on_release()
-
-        slider = w.Slider(card, s, (CARD_W - 196) * s, var, lo, hi, step, on_release=released)
-        card.put(self._accent(slider), 124 * s, y, anchor="w")
-
-    def _accent(self, widget):
-        self._accented.append(widget)
-        return widget
-
-    def _set_accent(self, color) -> None:
-        self.accent = tuple(color) if color is not None else w.DEFAULT_ACCENT
-        for widget in self._accented:
-            widget.set_accent(self.accent)
-        self._draw_brand_mark()
-
-    def _draw_brand_mark(self) -> None:
-        self._brand_photo = ImageTk.PhotoImage(logo.mark(round(19 * self.s), self.accent))
-        self.header.itemconfig(self.brand_mark, image=self._brand_photo)
+    def _update_keys_button(self) -> None:
+        text = "Change keys" if self._has_keys() else "Add keys"
+        if text != self._keys_button_text:
+            self._keys_button_text = text
+            self.keys_button.set_text(text)
+            self._spotify_row.after_idle(lambda: self._fit_row(self._spotify_row))
 
     # ---------- now playing ----------
+
+    def _set_bg_status(self, running: bool) -> None:
+        self._set_detail(self._bg_row, self._bg_text(), w.TEXT_2)
+        self.bg_btn.set_text("Stop" if running else "Start")
+        self._bg_row.after_idle(lambda: self._fit_row(self._bg_row))
 
     def _poll_background(self) -> None:
         """Mirror the background service's state file in the window."""
@@ -431,58 +633,65 @@ class App:
         running = state is not None
         if running != self._bg_running:
             self._bg_running = running
-            self.card_text(self.bg_text, "Running, keeps going when closed" if running else "Stopped",
-                           w.TEXT_2 if running else w.TEXT_3)
-            self.bg_btn.set_text("Stop" if running else "Start")
+            self._set_bg_status(running)
         status = state.get("status") if state else "stopped"
         message = state.get("message") if state else None
         seen = (status, state.get("item_id"), tuple(state.get("color") or ()),
                 message if status == "setup" else None) if state else ("stopped",)
-        if message and message != getattr(self, "_last_message", None):
+        if message and message != self._last_message:
             self._last_message = message
             self._set_status(message)
         if seen == self._state_seen:
             return
         self._state_seen = seen
 
-        label = {"playing": "Syncing", "idle": "Syncing", "paused": "Paused"}.get(status, "Off")
-        self.header.itemconfig(self.sync_lbl, text=label, fill=w.TEXT if label == "Syncing" else w.TEXT_2)
         if status == "playing":
             self._show_track(state)
             return
         self._track_key = None
+        self._track_color = None
+        self._cover = None
         title, sub = {
             "idle": ("Nothing playing", "Play something on Spotify, on any device"),
-            "paused": ("Paused", "Flip the switch in the corner to resume"),
+            "paused": ("Sync is off", "Your lights stay as they are"),
             "setup": ("Almost there", (state or {}).get("message", "").split(" (")[0]),
             "error": ("Having trouble", "Retrying in a moment..."),
             "starting": ("Starting...", ""),
-        }.get(status, ("Background is off", "Click Start under Setup to keep your lights synced"))
+        }.get(status, ("Background sync is stopped", "Start it under Connection to sync your lights"))
         self.hero.set_content(title, sub, "", None, None)
-        self._set_accent(None)
 
     def _show_track(self, state: dict) -> None:
-        key, color = state.get("image_url") or state.get("item_id"), tuple(state["color"])
-        if key != self._track_key:
-            self._cover = None
+        key = state.get("image_url") or state.get("item_id")
+        color = tuple(state["color"])
+        previous = self._track_key
         self._track_key, self._track_color = key, color
-        self.hero.set_text(state.get("title", ""), f"{state.get('artist', '')}  —  {state.get('album', '')}",
-                           f"Playing on {state.get('device', '')}")
-        self._set_accent(color)
-        url, cover = state.get("image_url"), self._cover
-        threading.Thread(target=self._render_hero, args=(key, color, url, cover), daemon=True).start()
+        title = state.get("title", "") or ""
+        artist = state.get("artist", "") or ""
+        album = state.get("album", "") or ""
+        device = state.get("device") or ""
+        self.hero.set_text(title, f"{artist}\n{album}", f"Playing on {device}" if device else "")
+        self.hero.set_color(color)
+        if key != previous:
+            threading.Thread(target=self._fetch_cover, args=(key, state.get("image_url")),
+                             daemon=True).start()
 
-    def _render_hero(self, key, color, url: str | None, cover: Image.Image | None) -> None:
-        """Off the Tk thread: download the cover if needed and draw the banner once."""
-        if cover is None and url:
+    def _fetch_cover(self, key, url: str | None) -> None:
+        """Off the Tk thread: download the cover at album size when Spotify offers it."""
+        cover = None
+        if url:
             from .color import fetch_image
 
-            try:
-                cover = Image.open(io.BytesIO(fetch_image(url)))
-                cover.load()
-            except Exception as exc:
-                log.debug("Cover download failed: %s", exc)
-        self.events.put(("hero", (key, color, cover, self.hero.compose(color, cover))))
+            urls = [url]
+            if "ab67616d00001e02" in url:
+                urls = [url.replace("ab67616d00001e02", "ab67616d0000b273"), url]
+            for candidate in urls:
+                try:
+                    cover = Image.open(io.BytesIO(fetch_image(candidate)))
+                    cover.load()
+                    break
+                except Exception as exc:
+                    log.debug("Cover download failed: %s", exc)
+        self.events.put(("hero", (key, cover)))
 
     # ---------- settings ----------
 
@@ -518,6 +727,7 @@ class App:
         if self._loading:
             return
         self.cfg = self._settings_from_ui()
+        self._update_keys_button()
         if self._save_job:
             self.root.after_cancel(self._save_job)
         self._save_job = self.root.after(SAVE_DELAY_MS, self._save)
@@ -566,7 +776,8 @@ class App:
             self.client_secret.set(_blank_placeholder(fresh.spotify_client_secret))
             self.neutral_well.set_color(fresh.neutral_color)
             self.idle_well.set_color(fresh.idle_color)
-            self._refresh_lights_text()
+            self._sync_idle_controls()
+            self._update_keys_button()
         finally:
             self._loading = False
 
@@ -578,6 +789,10 @@ class App:
         self.cfg = replace(self.cfg, **{attr: tuple(int(c) for c in rgb)})
         (self.neutral_well if attr == "neutral_color" else self.idle_well).set_color(getattr(self.cfg, attr))
         self._changed()
+
+    def _commit_brightness(self) -> None:
+        self._changed()
+        self._brightness_released()
 
     def _brightness_released(self) -> None:
         if not self.cfg.lights:
@@ -628,10 +843,13 @@ class App:
             self._background(lambda: autostart.set_enabled(True))
 
     def _toggle_keys(self) -> None:
-        if self.keys_card.winfo_ismapped():
+        if self._keys_open:
             self.keys_card.pack_forget()
+            self._keys_open = False
         else:
-            self.keys_card.pack(fill="x")
+            self.keys_card.pack(fill="x", after=self._spotify_row)
+            self._keys_open = True
+        self.viewport.canvas.after_idle(self.viewport._sync_content)
 
     def _discover(self) -> None:
         if self._scanning:
@@ -652,7 +870,6 @@ class App:
                   if e.get("enabled", True) or devices.identity(e) in seen]  # forget gone + unwanted
         self.cfg = replace(self.cfg, lights=merged)
         self._build_lights_card()
-        self._refresh_lights_text()
         self._changed()
         new = len(seen - before)
         if unpaired:
@@ -682,7 +899,7 @@ class App:
                 time.sleep(1)
             if waiting:
                 self.events.put(("log", "The Hue bridge wasn't paired (button not pressed in time). "
-                                        "Click Search again to retry."))
+                                        "Click Search to retry."))
 
         self._background(work)
 
@@ -690,13 +907,12 @@ class App:
         self.cfg = replace(self.cfg, hue_keys={**self.cfg.hue_keys, bridge: key},
                            lights=devices.merge(self.cfg.lights, lights))
         self._build_lights_card()
-        self._refresh_lights_text()
         self._changed()
         self._set_status(f"Paired with Philips Hue: {len(lights)} colour light(s) added.")
 
     def _test_lights(self) -> None:
         if not self.cfg.lights:
-            messagebox.showinfo("MusicMatch", "No lights yet. Click Find first.")
+            self._set_status("No lights yet. Search for lights first.")
             return
         lights = list(self.cfg.lights)
         self._set_status("Flashing red, green, blue...")
@@ -716,16 +932,11 @@ class App:
             return
         self._changed()
         if not self.cfg.spotify_client_id or not self.cfg.spotify_client_secret:
-            messagebox.showinfo(
-                "MusicMatch",
-                "Paste your Spotify Client ID and secret first.\n\n"
-                "Click 'Create an app on Spotify', choose Web API, set the redirect URI to "
-                f"{self.cfg.spotify_redirect_uri}, save, then copy the Client ID and secret here.",
-            )
+            self._set_status("Paste your Client ID and Client secret first, then click Connect.")
             return
         self._save()
         self._connecting_spotify = True
-        self.card_text(self.spotify_text, "Click Agree in your browser...", w.TEXT_2)
+        self._set_spotify("Click Agree in your browser...", w.TEXT_2)
         self._set_status("Opening Spotify in your default browser is normal. Sign in and click Agree; "
                          "MusicMatch will connect automatically when Spotify redirects back. "
                          f"If Spotify shows a redirect error, its dashboard must use exactly {self.cfg.spotify_redirect_uri}.")
@@ -773,7 +984,7 @@ class App:
             self.update_banner.pack_forget()
             return
         self.update_label.configure(text=f"MusicMatch {update.version} is available.")
-        self.update_banner.pack(side="top", fill="x", before=self.viewport)
+        self.update_banner.pack(side="top", fill="x", before=self.body)
 
     def _download_update(self) -> None:
         if self._update is not None:
@@ -824,23 +1035,22 @@ class App:
         if kind in ("log", "error"):
             self._set_status(data)
         elif kind == "hero":
-            key, color, cover, artwork = data
-            if key == self._track_key and color == self._track_color:
-                if cover is not None or key is None:
-                    self._cover = cover
-                if artwork.size != (self.hero.W, self.hero.H) or (key is not None and cover is None and self._cover is not None):
-                    self._schedule_resize_finish()
-                else:
-                    self.hero.show(artwork)
+            key, cover = data
+            if key == self._track_key:
+                self._cover = cover
+                self.hero.set_cover(cover)
         elif kind == "spotify":
             self._connecting_spotify = False
-            self.card_text(self.spotify_text, f"Connected as {data}", w.TEXT_2)
+            was_first_run = self._first_run_order
+            self._set_spotify(f"Connected as {data}", w.TEXT_2)
             self._set_status(f"Spotify connected as {data}. You can close the browser tab and play some music.")
-            if self.keys_card.winfo_ismapped():
+            if was_first_run:
+                self._build_settings(self._settings_columns)
+            if self._keys_open:
                 self._toggle_keys()
         elif kind == "spotify_error":
             self._connecting_spotify = False
-            self.card_text(self.spotify_text, "Not connected", "#e5735f")
+            self._set_spotify("Not connected", w.ERROR)
             self._set_status(f"Spotify: {data}")
         elif kind == "lights":
             self._lights_found(*data)
@@ -853,17 +1063,9 @@ class App:
         elif kind == "update":
             self._show_update(data)
 
-    def card_text(self, item, text: str, color: str) -> None:
-        self._setup_card.itemconfig(item, text=text, fill=color)
-
-    def _refresh_lights_text(self) -> None:
-        self._setup_card.itemconfig(self.lights_text, text=self._lights_text())
-
-    def _lights_text(self) -> str:
-        if not self.cfg.lights:
-            return "None yet"
-        on = len(self.cfg.enabled_lights())
-        return f"{on} syncing" if on else "All switched off"
+    def _set_spotify(self, text: str, color: str) -> None:
+        self._spotify_status = (text, color)
+        self._set_detail(self._spotify_row, text, color)
 
     def _set_status(self, text: str) -> None:
         self.status.config(text=text)

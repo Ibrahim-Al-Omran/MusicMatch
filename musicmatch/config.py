@@ -89,11 +89,11 @@ class Config:
             or self.spotify_client_id.startswith("PASTE_")
         ):
             raise ConfigError(
-                "Connect Spotify first: click Keys under Setup (or fill in config.json)."
+                "Connect Spotify first: click Add keys under Connection (or fill in config.json)."
             )
         if need_lights and not self.enabled_lights():
             raise ConfigError(
-                "No lights yet: click Find under Setup (or run `musicmatch discover --save`)."
+                "No lights yet: click Search next to Lights (or run `musicmatch discover --save`)."
             )
         if self.color_mode not in COLOR_MODES:
             raise ConfigError(f"color_mode must be one of {COLOR_MODES}")
